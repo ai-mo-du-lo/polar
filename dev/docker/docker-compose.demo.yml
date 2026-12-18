@@ -195,7 +195,14 @@ services:
       GF_SECURITY_ADMIN_USER: polar
       GF_SECURITY_ADMIN_PASSWORD: polar
       GF_USERS_ALLOW_SIGN_UP: "false"
-    depends_on: [prometheus]
+      # No plugin downloads at start: the demo uses only bundled data sources.
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+    depends_on: [prometheus, mimir, loki, tempo]
+    # `start` reloads provisioned rules through the API once Grafana answers.
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:3000/api/health"]
+      interval: 5s
+      retries: 30
 
   # ── OTel fan-out (FixBugs alert-demo-videos 01) ─────────────────
   otel-collector:
@@ -232,7 +239,7 @@ services:
     volumes:
       - ./demo/tempo.yaml:/etc/tempo.yaml:ro
       - tempo_data:/var/tempo
-    mem_limit: 256m
+    mem_limit: 384m
 
   jaeger:
     image: cr.jaegertracing.io/jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e
