@@ -1,0 +1,50 @@
+# Mimir for the FixBugs demo stack: one process, local disk, no tenants
+# (requests are tenant "anonymous"). Series arrive from the collector by
+# remote write; queries go to /prometheus/api/v1/*.
+multitenancy_enabled: false
+
+server:
+  http_listen_port: 9009
+  log_level: warn
+
+common:
+  storage:
+    backend: filesystem
+    filesystem:
+      dir: /data/mimir/common
+
+blocks_storage:
+  filesystem:
+    dir: /data/mimir/blocks
+  tsdb:
+    dir: /data/mimir/tsdb
+    retention_period: 48h
+  bucket_store:
+    sync_dir: /data/mimir/tsdb-sync
+
+compactor:
+  data_dir: /data/mimir/compactor
+
+distributor:
+  ring:
+    instance_addr: 127.0.0.1
+    kvstore:
+      store: inmemory
+
+ingester:
+  ring:
+    instance_addr: 127.0.0.1
+    kvstore:
+      store: inmemory
+    replication_factor: 1
+
+store_gateway:
+  sharding_ring:
+    replication_factor: 1
+
+ruler_storage:
+  filesystem:
+    dir: /data/mimir/rules
+
+usage_stats:
+  enabled: false

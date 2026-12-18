@@ -8,7 +8,16 @@
 #
 #   Locust ──► api :18000 ──remote write──► prometheus :19090 ──► alertmanager :19093
 #                 │                              │
-#                 └── Sentry (POLAR_SENTRY_DSN)  └── grafana :13001
+#                 ├── Sentry (POLAR_SENTRY_DSN)  └── grafana :13001
+#                 │
+#                 └──OTLP──► otel-collector ──► traces   tempo :13200, jaeger :17686
+#                                          ├─► logs     loki :13100, elasticsearch :19200
+#                                          └─► metrics  mimir :19009, prometheus (remote write)
+#
+# Monitoring images run by the digests FixBugs pins for its real-backend
+# tests (fixbugs/tests/fixtures/real_backends/image_pins.json); the
+# collector's pin is tools/demo-stack/image_pins.json. Backends publish on
+# 127.0.0.1 only.
 #
 # Credentials below are Polar's public local-dev defaults. Real secrets
 # (Sentry DSN, Stripe test keys) come from the host environment, which the
@@ -62,6 +71,9 @@ x-backend-env: &backend-env
   POLAR_STRIPE_WEBHOOK_SECRET: ${POLAR_STRIPE_WEBHOOK_SECRET:-unset}
   POLAR_STRIPE_CONNECT_WEBHOOK_SECRET: ${POLAR_STRIPE_CONNECT_WEBHOOK_SECRET:-unset}
 
+# Polar's local-dev Elasticsearch login (user `elastic`), like the database's.
+x-elastic-password: &elastic-password polar-elastic
+
 x-backend: &backend
   build:
     context: ../..
@@ -113,6 +125,16 @@ services:
   api:
     <<: *backend
     command: ["api"]
+    # OTLP export (traces, metrics, logs) for the demo's signal backends; the
+    # worker does not export. Stable HTTP semconv names the request metric
+    # http.server.request.duration.
+    environment:
+      <<: *backend-env
+      SERVICE_NAME: polar-api
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+      OTEL_SEMCONV_STABILITY_OPT_IN: http
+      OTEL_METRIC_EXPORT_INTERVAL: "5000"
     ports: ["18000:8000"]
     volumes:
       - ../../server:/app/server:cached
@@ -145,7 +167,7 @@ services:
       api: { condition: service_started }
 
   prometheus:
-    image: prom/prometheus:v3.7.3
+    image: prom/prometheus:v3.7.3@sha256:49214755b6153f90a597adcbff0252cc61069f8ab69ce8411285cd4a560e8038
     ports: ["19090:9090"]
     volumes:
       - ./demo/prometheus.yml:/etc/prometheus/prometheus.yml:ro
@@ -157,14 +179,14 @@ services:
       - "--web.enable-remote-write-receiver"
 
   alertmanager:
-    image: prom/alertmanager:v0.28.1
+    image: prom/alertmanager:v0.28.1@sha256:27c475db5fb156cab31d5c18a4251ac7ed567746a2483ff264516437a39b15ba
     ports: ["19093:9093"]
     volumes:
       - ./demo/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
 
   grafana:
     # FixBugs' Grafana alert source accepts exactly 13.0.2 (version-gated).
-    image: grafana/grafana:13.0.2
+    image: grafana/grafana:13.0.2@sha256:5dad0df181cb644a14e13617b913b261a54f7d4fd4510721dba420929f35bea2
     ports: ["13001:3000"]
     volumes:
       - ../../server/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
@@ -174,6 +196,72 @@ services:
       GF_SECURITY_ADMIN_PASSWORD: polar
       GF_USERS_ALLOW_SIGN_UP: "false"
     depends_on: [prometheus]
+
+  # ── OTel fan-out (FixBugs alert-demo-videos 01) ─────────────────
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.167.0@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./demo/otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    environment:
+      ELASTIC_PASSWORD: *elastic-password
+    mem_limit: 192m
+
+  mimir:
+    image: grafana/mimir:3.2.7@sha256:f040b3af6573f8f84403888ff121b45f0d981369622a5f93740d157367346fa6
+    command: ["-config.file=/etc/mimir.yaml", "-target=all"]
+    ports: ["127.0.0.1:19009:9009"]
+    volumes:
+      - ./demo/mimir.yaml:/etc/mimir.yaml:ro
+      - mimir_data:/data/mimir
+    mem_limit: 512m
+
+  loki:
+    image: grafana/loki:3.7.11@sha256:4c86f2ad5003304c8da84d29da2279b04eb999d716f8089c88e4fa4a44b0781e
+    command: ["-config.file=/etc/loki/loki.yaml"]
+    ports: ["127.0.0.1:13100:3100"]
+    volumes:
+      - ./demo/loki.yaml:/etc/loki/loki.yaml:ro
+      - loki_data:/loki
+    mem_limit: 256m
+
+  tempo:
+    image: grafana/tempo:3.1.1@sha256:64e2fbd56d9c2b3412a4b430a58ea59e91a670b1e75f920a0c702213ad145044
+    command: ["-config.file=/etc/tempo.yaml"]
+    ports: ["127.0.0.1:13200:3200"]
+    volumes:
+      - ./demo/tempo.yaml:/etc/tempo.yaml:ro
+      - tempo_data:/var/tempo
+    mem_limit: 256m
+
+  jaeger:
+    image: cr.jaegertracing.io/jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e
+    command: ["--config=/etc/jaeger/config.yaml"]
+    ports: ["127.0.0.1:17686:16686"]
+    volumes:
+      - ./demo/jaeger.yaml:/etc/jaeger/config.yaml:ro
+    mem_limit: 256m
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.5.0@sha256:8818ab9af72d7482e38a9d6f0454d5ee667564a25bbdc42360c0f9b8f8f72fc5
+    ports: ["127.0.0.1:19200:9200"]
+    environment:
+      discovery.type: single-node
+      ES_JAVA_OPTS: -Xms256m -Xmx256m
+      ELASTIC_PASSWORD: *elastic-password
+      xpack.security.enabled: "true"
+      xpack.security.http.ssl.enabled: "false"
+      xpack.license.self_generated.type: basic
+      xpack.ml.enabled: "false"
+      # The demo's data is tiny; a full host disk must not block writes.
+      cluster.routing.allocation.disk.threshold_enabled: "false"
+    volumes: ["elasticsearch_data:/usr/share/elasticsearch/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -u elastic:$$ELASTIC_PASSWORD http://localhost:9200/_cluster/health"]
+      interval: 10s
+      retries: 30
+      start_period: 60s
+    mem_limit: 768m
 
   # Load generator, started on demand by FixBugs' `tools/demo-stack/cli.mjs load`
   # (profile keeps it out of `up`). Token and seed ids come from that process.
@@ -190,6 +278,10 @@ services:
       api: { condition: service_healthy }
 
 volumes:
+  mimir_data:
+  loki_data:
+  tempo_data:
+  elasticsearch_data:
   postgres_data:
   minio_data:
   uv_cache:

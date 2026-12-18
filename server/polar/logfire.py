@@ -31,6 +31,7 @@ from polar.config import settings
 from polar.kit.aws import get_credentials
 from polar.kit.db.postgres import Engine
 from polar.observability.otel_prometheus import PrometheusMeterProvider
+from polar.observability.otlp import metrics_options
 
 Matcher = Callable[[str, "Attributes | None"], bool]
 
@@ -219,6 +220,7 @@ def configure_logfire(service_name: Literal["server", "worker"]) -> None:
             root_path="server",
         ),
         console=False,
+        metrics=metrics_options(),
         sampling=logfire.SamplingOptions.level_or_duration(
             head=ParentBased(
                 IgnoreSampler((_healthz_matcher, _worker_health_matcher)),

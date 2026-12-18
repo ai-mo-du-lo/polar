@@ -63,6 +63,7 @@ from polar.observability.remote_write import (
     start_remote_write_pusher,
     stop_remote_write_pusher,
 )
+from polar.observability.server_errors import ServerErrorMiddleware
 from polar.observability.slo import start_slo_metrics, stop_slo_metrics
 from polar.postgres import (
     create_async_engine,
@@ -234,6 +235,7 @@ def create_app() -> FastAPI:
     app.add_middleware(MaxBodySizeMiddleware, limit=settings.API_MAX_REQUEST_BODY_SIZE)
     if not settings.is_testing():
         app.add_middleware(HttpMetricsMiddleware)
+    app.add_middleware(ServerErrorMiddleware)
 
     configure_cors(app)
 

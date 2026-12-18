@@ -21,6 +21,8 @@ from polar.observability.http_metrics import (
 from polar.observability.utils import get_path_template
 
 POLAR_PACKAGE_PREFIX = "polar."
+# Middlewares on every traceback: never the site of an error.
+MIDDLEWARE_MODULES = frozenset({__name__, "polar.observability.server_errors"})
 
 
 def describe_exception(exc: BaseException) -> str:
@@ -39,8 +41,8 @@ def describe_exception(exc: BaseException) -> str:
     while tb is not None:
         frame = tb.tb_frame
         module = frame.f_globals.get("__name__", "")
-        # This middleware's own frame is on every traceback; skip it.
-        if module.startswith(POLAR_PACKAGE_PREFIX) and module != __name__:
+        # The middlewares' own frames are on every traceback; skip them.
+        if module.startswith(POLAR_PACKAGE_PREFIX) and module not in MIDDLEWARE_MODULES:
             site = f"{module}:{frame.f_code.co_name}"
         tb = tb.tb_next
 

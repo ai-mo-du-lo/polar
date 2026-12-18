@@ -8,6 +8,7 @@ import structlog
 from logfire.integrations.structlog import LogfireProcessor
 
 from polar.config import settings
+from polar.observability.otlp import SERVER_ERROR_LOGGER, otlp_export_enabled
 from polar.observability.task_logging import TaskLogFilter
 
 Logger = structlog.stdlib.BoundLogger
@@ -62,6 +63,17 @@ class Logging[RendererType]:
     @classmethod
     def configure_stdlib(cls, *, logfire: bool) -> None:
         level = cls.get_level()
+
+        # Server-error lines also go out as OTel log records when OTLP
+        # export is on (FixBugs demo stack); listed so dictConfig keeps
+        # the logger enabled either way.
+        otlp_handlers: dict[str, Any] = {}
+        if otlp_export_enabled():
+            otlp_handlers["otlp"] = {
+                "()": "polar.observability.otlp.log_export_handler",
+                "level": "ERROR",
+            }
+
         logging.config.dictConfig(
             {
                 "version": 1,
@@ -98,6 +110,7 @@ class Logging[RendererType]:
                         "formatter": "polar",
                         "filters": ["task_message"],
                     },
+                    **otlp_handlers,
                 },
                 "loggers": {
                     "": {
@@ -120,6 +133,10 @@ class Logging[RendererType]:
                             "apscheduler",
                             "reauth",
                         ]
+                    },
+                    SERVER_ERROR_LOGGER: {
+                        "handlers": list(otlp_handlers),
+                        "propagate": True,
                     },
                     # Access messages contain raw request targets; use HTTP spans.
                     "uvicorn.access": {

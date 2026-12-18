@@ -13,6 +13,10 @@ from polar.exceptions import (
     PolarRedirectionError,
     PolarRequestValidationError,
 )
+from polar.observability.server_errors import (
+    SERVER_ERROR_MIN_STATUS,
+    report_server_error,
+)
 
 
 @overload
@@ -35,6 +39,8 @@ async def polar_exception_handler(
     connection: HTTPConnection, exc: Exception
 ) -> JSONResponse | None:
     assert isinstance(exc, PolarError)
+    if exc.status_code >= SERVER_ERROR_MIN_STATUS:
+        report_server_error(type(exc).__name__, exc)
     response = JSONResponse(
         status_code=exc.status_code,
         content={"error": type(exc).__name__, "detail": jsonable_encoder(exc.detail)},

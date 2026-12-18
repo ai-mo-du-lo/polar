@@ -1,0 +1,64 @@
+# OpenTelemetry collector for the FixBugs demo stack: the api exports OTLP
+# here; each signal fans out to two backends.
+#
+#   api ──OTLP/HTTP :4318──► collector ──► traces   Tempo, Jaeger
+#                                      ├─► logs     Loki, Elasticsearch
+#                                      └─► metrics  Mimir, Prometheus (remote write)
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 96
+
+extensions:
+  # Polar's local-dev Elasticsearch login (compose ELASTIC_PASSWORD).
+  basicauth/elasticsearch:
+    client_auth:
+      username: elastic
+      password: ${env:ELASTIC_PASSWORD}
+
+exporters:
+  otlp/tempo:
+    endpoint: tempo:4317
+    tls:
+      insecure: true
+  otlp/jaeger:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+  otlphttp/loki:
+    endpoint: http://loki:3100/otlp
+  elasticsearch:
+    endpoints: [http://elasticsearch:9200]
+    auth:
+      authenticator: basicauth/elasticsearch
+    # Default otel mapping: data streams logs-<dataset>.otel-<namespace>,
+    # body under body.text.
+  prometheusremotewrite/prometheus:
+    endpoint: http://prometheus:9090/api/v1/write
+  prometheusremotewrite/mimir:
+    endpoint: http://mimir:9009/api/v1/push
+
+service:
+  extensions: [basicauth/elasticsearch]
+  telemetry:
+    logs:
+      level: warn
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter]
+      exporters: [otlp/tempo, otlp/jaeger]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter]
+      exporters: [otlphttp/loki, elasticsearch]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter]
+      exporters: [prometheusremotewrite/prometheus, prometheusremotewrite/mimir]
