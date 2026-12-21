@@ -614,12 +614,25 @@ class CustomerService:
                     ]
                 ) from e
 
+        update_dict = customer_update.model_dump(
+            exclude={"email", "tax_id", "billing_address"},
+            exclude_unset=True,
+            by_alias=True,
+        )
+        if "billing_address" in customer_update.model_fields_set:
+            update_dict["billing_address"] = customer_update.billing_address
+            if (
+                customer.billing_address is not None
+                and customer_update.billing_address is not None
+                and customer.billing_address.to_dict()
+                == customer_update.billing_address.to_dict()
+            ):
+                update_dict["billing_address"] = customer.billing_address
+
         try:
             updated_customer = await repository.update(
                 customer,
-                update_dict=customer_update.model_dump(
-                    exclude={"email", "tax_id"}, exclude_unset=True, by_alias=True
-                ),
+                update_dict=update_dict,
             )
         except IntegrityError as e:
             error_str = str(e)
