@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from httpx import AsyncClient
 
+from polar.kit.address import Address
 from polar.kit.utils import utc_now
 from polar.member.repository import MemberRepository
 from polar.models import (
@@ -1370,6 +1371,81 @@ class TestUpdateCustomer:
         json = response.json()
         assert json["email"] == "email.updated@example.com"
         assert json["email_verified"] is False
+
+    @pytest.mark.auth
+    async def test_billing_address_update(
+        self,
+        client: AsyncClient,
+        session: AsyncSession,
+        user_organization: UserOrganization,
+        customer: Customer,
+    ) -> None:
+        address = Address.model_validate(
+            {
+                "line1": "123 Test Street",
+                "line2": None,
+                "postal_code": "11122",
+                "city": "Stockholm",
+                "state": None,
+                "country": "SE",
+            }
+        )
+        response = await client.patch(
+            f"/v1/customers/{customer.id}",
+            json={"billing_address": address.model_dump(mode="json")},
+        )
+
+        assert response.status_code == 200
+        assert Address.model_validate(response.json()["billing_address"]) == address
+        await session.refresh(customer)
+        assert customer.billing_address == address
+
+    @pytest.mark.auth
+    async def test_billing_address_clear(
+        self,
+        client: AsyncClient,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        user_organization: UserOrganization,
+        customer: Customer,
+    ) -> None:
+        customer.billing_address = Address.model_validate({"country": "SE"})
+        await save_fixture(customer)
+
+        response = await client.patch(
+            f"/v1/customers/{customer.id}", json={"billing_address": None}
+        )
+
+        assert response.status_code == 200
+        assert response.json()["billing_address"] is None
+        await session.refresh(customer)
+        assert customer.billing_address is None
+
+    @pytest.mark.auth
+    async def test_omitted_billing_address_is_preserved(
+        self,
+        client: AsyncClient,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        user_organization: UserOrganization,
+        customer: Customer,
+    ) -> None:
+        address = Address.model_validate(
+            {"line1": "123 Test Street", "country": "SE"}
+        )
+        customer.billing_address = address
+        await save_fixture(customer)
+
+        response = await client.patch(
+            f"/v1/customers/{customer.id}", json={"name": "Updated Customer Name"}
+        )
+
+        assert response.status_code == 200
+        assert response.json()["name"] == "Updated Customer Name"
+        assert Address.model_validate(response.json()["billing_address"]) == address
+        await session.refresh(customer)
+        assert customer.name == "Updated Customer Name"
+        assert customer.billing_address == address
 
     @pytest.mark.auth
     async def test_metadata_update(

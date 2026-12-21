@@ -8,6 +8,7 @@ from sqlalchemy import inspect
 
 from polar.customer.repository import CustomerRepository, CustomerStripeIdentity
 from polar.event.system import SystemEvent
+from polar.kit.address import Address
 from polar.models import (
     Customer,
     MerchantMigrationRecord,
@@ -365,6 +366,138 @@ async def test_update_without_changes(
     await repository.update(customer)
 
     enqueue_job_mock.assert_not_called()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("flush", [False, True])
+class TestUpdateBillingAddress:
+    @pytest.mark.parametrize("via_update_dict", [False, True])
+    async def test_changed_address(
+        self,
+        mocker: MockerFixture,
+        session: AsyncSession,
+        customer: Customer,
+        repository: CustomerRepository,
+        flush: bool,
+        via_update_dict: bool,
+    ) -> None:
+        address = Address.model_validate(
+            {
+                "line1": "123 Test Street",
+                "line2": None,
+                "postal_code": "11122",
+                "city": "Stockholm",
+                "state": None,
+                "country": "SE",
+            }
+        )
+        customer.billing_address = None
+        await session.flush()
+        enqueue_job_mock = mocker.patch("polar.customer.repository.enqueue_job")
+
+        if via_update_dict:
+            await repository.update(
+                customer,
+                update_dict={"billing_address": address.model_dump()},
+                flush=flush,
+            )
+        else:
+            customer.billing_address = address
+            await repository.update(customer, flush=flush)
+
+        assert enqueue_job_mock.call_args_list == [
+            call("customer.webhook", WebhookEventType.customer_updated, customer.id),
+            call(
+                "customer.event",
+                customer.id,
+                SystemEvent.customer_updated,
+                {"billing_address": address.to_dict()},
+            ),
+        ]
+        assert "line2" not in address.to_dict()
+        assert "state" not in address.to_dict()
+        await session.flush()
+        await session.refresh(customer)
+        assert isinstance(customer.billing_address, Address)
+        assert customer.billing_address == address
+
+    async def test_clear_address(
+        self,
+        mocker: MockerFixture,
+        session: AsyncSession,
+        customer: Customer,
+        repository: CustomerRepository,
+        flush: bool,
+    ) -> None:
+        customer.billing_address = Address.model_validate({"country": "SE"})
+        await session.flush()
+        enqueue_job_mock = mocker.patch("polar.customer.repository.enqueue_job")
+
+        await repository.update(
+            customer, update_dict={"billing_address": None}, flush=flush
+        )
+
+        assert enqueue_job_mock.call_args_list == [
+            call("customer.webhook", WebhookEventType.customer_updated, customer.id),
+            call(
+                "customer.event",
+                customer.id,
+                SystemEvent.customer_updated,
+                {"billing_address": None},
+            ),
+        ]
+        await session.flush()
+        await session.refresh(customer)
+        assert customer.billing_address is None
+
+    async def test_omitted_address(
+        self,
+        mocker: MockerFixture,
+        session: AsyncSession,
+        customer: Customer,
+        repository: CustomerRepository,
+        flush: bool,
+    ) -> None:
+        address = Address.model_validate({"country": "SE"})
+        customer.billing_address = address
+        await session.flush()
+        enqueue_job_mock = mocker.patch("polar.customer.repository.enqueue_job")
+
+        await repository.update(
+            customer, update_dict={"name": "Updated Customer Name"}, flush=flush
+        )
+
+        assert enqueue_job_mock.call_args_list == [
+            call("customer.webhook", WebhookEventType.customer_updated, customer.id),
+            call(
+                "customer.event",
+                customer.id,
+                SystemEvent.customer_updated,
+                {"name": "Updated Customer Name"},
+            ),
+        ]
+        await session.flush()
+        await session.refresh(customer)
+        assert customer.billing_address == address
+
+    async def test_equal_address_does_not_notify(
+        self,
+        mocker: MockerFixture,
+        session: AsyncSession,
+        customer: Customer,
+        repository: CustomerRepository,
+        flush: bool,
+    ) -> None:
+        address = Address.model_validate({"country": "SE"})
+        customer.billing_address = address
+        await session.flush()
+        enqueue_job_mock = mocker.patch("polar.customer.repository.enqueue_job")
+
+        customer.billing_address = address.model_copy()
+        await repository.update(customer, flush=flush)
+
+        enqueue_job_mock.assert_not_called()
+        assert not session.is_modified(customer, include_collections=False)
 
 
 @pytest.mark.anyio

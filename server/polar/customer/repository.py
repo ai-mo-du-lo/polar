@@ -151,7 +151,9 @@ class CustomerRepository(
 
             changed, value = _get_changed_value(inspection, "billing_address")
             if changed:
-                updated_fields["billing_address"] = value.to_dict() if value else None
+                updated_fields["billing_address"] = (
+                    Address.model_validate(value).to_dict() if value else None
+                )
 
             changed, value = _get_changed_value(inspection, "tax_id")
             if changed:
