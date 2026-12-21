@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from httpx import AsyncClient
 
+from polar.kit.address import Address, CountryAlpha2
 from polar.kit.utils import utc_now
 from polar.member.repository import MemberRepository
 from polar.models import (
@@ -1391,6 +1392,66 @@ class TestUpdateCustomer:
 
         json = response.json()
         assert json["metadata"] == {"test": "test"}
+
+    @pytest.mark.auth
+    @pytest.mark.parametrize("has_address", [False, True])
+    @pytest.mark.parametrize("country_only", [False, True])
+    async def test_billing_address_update(
+        self,
+        has_address: bool,
+        country_only: bool,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        client: AsyncClient,
+        user_organization: UserOrganization,
+        organization: Organization,
+    ) -> None:
+        customer = await create_customer(
+            save_fixture,
+            organization=organization,
+            billing_address=Address(
+                line1="Old street",
+                line2="Old apartment",
+                city="Paris",
+                state="Old state",
+                postal_code="75001",
+                country=CountryAlpha2("FR"),
+            ) if has_address else None,
+        )
+        address_payload = {"country": "us"}
+        if not country_only:
+            address_payload.update(
+                line1="123 Main St",
+                line2="",
+                city="San Francisco",
+                state="CA",
+                postal_code="94102",
+            )
+
+        response = await client.patch(
+            f"/v1/customers/{customer.id}",
+            json={
+                "billing_address": address_payload,
+                "metadata": {"address_source": "customer"},
+            },
+        )
+
+        assert response.status_code == 200
+        expected_address = {
+            "line1": None if country_only else "123 Main St",
+            "line2": None,
+            "city": None if country_only else "San Francisco",
+            "state": None if country_only else "US-CA",
+            "postal_code": None if country_only else "94102",
+            "country": "US",
+        }
+        assert response.json()["billing_address"] == expected_address
+        assert response.json()["metadata"] == {"address_source": "customer"}
+
+        await session.refresh(customer)
+        assert isinstance(customer.billing_address, Address)
+        assert customer.billing_address.model_dump(mode="json") == expected_address
+        assert customer.user_metadata == {"address_source": "customer"}
 
     @pytest.mark.auth
     async def test_empty_external_id_converts_to_none(

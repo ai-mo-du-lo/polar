@@ -9,6 +9,7 @@ from polar.customer.repository import CustomerRepository
 from polar.customer.schemas.customer import (
     CustomerIndividualCreate,
     CustomerUpdate,
+    CustomerUpdateExternalID,
 )
 from polar.customer.service import customer as customer_service
 from polar.event.system import SystemEvent
@@ -688,31 +689,194 @@ class TestUpdate:
 
         assert updated_customer.email == customer.email
 
+    @pytest.mark.parametrize("update_schema", [CustomerUpdate, CustomerUpdateExternalID])
+    @pytest.mark.parametrize("has_address", [False, True])
+    @pytest.mark.parametrize("country_only", [False, True])
     async def test_valid_billing_address(
-        self, session: AsyncSession, customer: Customer
+        self,
+        update_schema: type[CustomerUpdate] | type[CustomerUpdateExternalID],
+        has_address: bool,
+        country_only: bool,
+        mocker: MockerFixture,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        organization: Organization,
     ) -> None:
-        updated_customer = await customer_service.update(
-            session,
-            customer,
-            CustomerUpdate(
-                billing_address=AddressInput(
-                    line1="123 Main St",
-                    city="San Francisco",
-                    state="CA",
-                    postal_code="94102",
-                    country=CountryAlpha2Input("US"),
-                )
-            ),
+        customer = await create_customer(
+            save_fixture,
+            organization=organization,
+            billing_address=Address(
+                line1="Old street",
+                line2="Old apartment",
+                city="Paris",
+                state="Old state",
+                postal_code="75001",
+                country=CountryAlpha2("FR"),
+            ) if has_address else None,
         )
+        await session.refresh(customer)
+        enqueue_job_mock = mocker.patch("polar.customer.repository.enqueue_job")
+        address_payload = {"country": "us"}
+        if not country_only:
+            address_payload.update(
+                line1="123 Main St",
+                line2="",
+                city="San Francisco",
+                state="CA",
+                postal_code="94102",
+            )
+        customer_update = update_schema.model_validate(
+            {
+                "billing_address": address_payload,
+                "metadata": {"address_source": "customer"},
+            }
+        )
+        expected_address = {"country": "US"}
+        if not country_only:
+            expected_address.update(
+                line1="123 Main St",
+                city="San Francisco",
+                state="US-CA",
+                postal_code="94102",
+            )
+
+        updated_customer = await customer_service.update(
+            session, customer, customer_update
+        )
+
+        assert isinstance(updated_customer.billing_address, Address)
+        assert updated_customer.billing_address is customer_update.billing_address
+        assert updated_customer.billing_address.to_dict() == expected_address
+        assert updated_customer.user_metadata == {"address_source": "customer"}
+        enqueue_job_mock.assert_any_call(
+            "customer.event",
+            customer.id,
+            SystemEvent.customer_updated,
+            {
+                "billing_address": expected_address,
+                "metadata": {"address_source": "customer"},
+            },
+        )
+
         await session.flush()
         await session.refresh(updated_customer)
 
-        assert updated_customer.billing_address is not None
-        assert updated_customer.billing_address.line1 == "123 Main St"
-        assert updated_customer.billing_address.city == "San Francisco"
-        assert updated_customer.billing_address.state == "US-CA"
-        assert updated_customer.billing_address.postal_code == "94102"
-        assert updated_customer.billing_address.country == "US"
+        assert isinstance(updated_customer.billing_address, Address)
+        assert updated_customer.billing_address.to_dict() == expected_address
+        assert updated_customer.billing_address.line2 is None
+        assert updated_customer.billing_address.state == (
+            None if country_only else "US-CA"
+        )
+        assert updated_customer.user_metadata == {"address_source": "customer"}
+
+    @pytest.mark.parametrize("update_schema", [CustomerUpdate, CustomerUpdateExternalID])
+    @pytest.mark.parametrize("has_address", [False, True])
+    async def test_omitted_billing_address(
+        self,
+        update_schema: type[CustomerUpdate] | type[CustomerUpdateExternalID],
+        has_address: bool,
+        mocker: MockerFixture,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        organization: Organization,
+    ) -> None:
+        customer = await create_customer(
+            save_fixture,
+            organization=organization,
+            billing_address=Address(country=CountryAlpha2("FR"))
+            if has_address else None,
+        )
+        await session.refresh(customer)
+        original_address = customer.billing_address
+        enqueue_job_mock = mocker.patch("polar.customer.repository.enqueue_job")
+
+        updated_customer = await customer_service.update(
+            session, customer, update_schema(name="Updated customer")
+        )
+
+        assert updated_customer.billing_address is original_address
+        enqueue_job_mock.assert_any_call(
+            "customer.event",
+            customer.id,
+            SystemEvent.customer_updated,
+            {"name": "Updated customer"},
+        )
+        await session.flush()
+        await session.refresh(updated_customer)
+        assert updated_customer.billing_address == original_address
+
+    @pytest.mark.parametrize("update_schema", [CustomerUpdate, CustomerUpdateExternalID])
+    async def test_explicit_null_billing_address_when_unset(
+        self,
+        update_schema: type[CustomerUpdate] | type[CustomerUpdateExternalID],
+        mocker: MockerFixture,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        organization: Organization,
+    ) -> None:
+        customer = await create_customer(
+            save_fixture, organization=organization, billing_address=None
+        )
+        enqueue_job_mock = mocker.patch("polar.customer.repository.enqueue_job")
+
+        with pytest.raises(PolarRequestValidationError) as exc_info:
+            await customer_service.update(
+                session, customer, update_schema(billing_address=None)
+            )
+
+        assert exc_info.value.errors()[0]["loc"] == ("body", "billing_address")
+        enqueue_job_mock.assert_not_called()
+        await session.flush()
+        await session.refresh(customer)
+        assert customer.billing_address is None
+
+    @pytest.mark.parametrize("update_schema", [CustomerUpdate, CustomerUpdateExternalID])
+    async def test_identical_billing_address_does_not_report_change(
+        self,
+        update_schema: type[CustomerUpdate] | type[CustomerUpdateExternalID],
+        mocker: MockerFixture,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        organization: Organization,
+    ) -> None:
+        customer = await create_customer(
+            save_fixture,
+            organization=organization,
+            billing_address=Address(
+                line1="123 Main St",
+                state="US-CA",
+                country=CountryAlpha2("US"),
+            ),
+        )
+        await session.refresh(customer)
+        original_address = customer.billing_address
+        enqueue_job_mock = mocker.patch("polar.customer.repository.enqueue_job")
+
+        updated_customer = await customer_service.update(
+            session,
+            customer,
+            update_schema.model_validate(
+                {
+                    "name": "Updated customer",
+                    "billing_address": {
+                        "line1": "123 Main St",
+                        "state": "CA",
+                        "country": "us",
+                    },
+                }
+            ),
+        )
+
+        assert updated_customer.billing_address is original_address
+        enqueue_job_mock.assert_any_call(
+            "customer.event",
+            customer.id,
+            SystemEvent.customer_updated,
+            {"name": "Updated customer"},
+        )
+        await session.flush()
+        await session.refresh(updated_customer)
+        assert updated_customer.billing_address == original_address
 
     async def test_upgrade_type_individual_to_team(
         self,
