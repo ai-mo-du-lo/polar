@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from httpx import AsyncClient
 
+from polar.kit.address import Address, CountryAlpha2
 from polar.kit.utils import utc_now
 from polar.member.repository import MemberRepository
 from polar.models import (
@@ -1370,6 +1371,77 @@ class TestUpdateCustomer:
         json = response.json()
         assert json["email"] == "email.updated@example.com"
         assert json["email_verified"] is False
+
+    @pytest.mark.auth(AuthSubjectFixture(subject="organization"))
+    async def test_billing_address_update(
+        self,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        client: AsyncClient,
+        organization: Organization,
+    ) -> None:
+        customer = await create_customer(
+            save_fixture,
+            organization=organization,
+            billing_address=Address(country=CountryAlpha2("FR")),
+        )
+        response = await client.patch(
+            f"/v1/customers/{customer.id}",
+            json={
+                "billing_address": {
+                    "line1": "123 Main St",
+                    "city": "San Francisco",
+                    "state": "CA",
+                    "postal_code": "94102",
+                    "country": "US",
+                }
+            },
+        )
+
+        assert response.status_code == 200
+        assert response.json()["billing_address"] == {
+            "line1": "123 Main St",
+            "line2": None,
+            "city": "San Francisco",
+            "state": "US-CA",
+            "postal_code": "94102",
+            "country": "US",
+        }
+
+        await session.refresh(customer)
+        assert type(customer.billing_address) is Address
+        assert customer.billing_address.to_dict() == {
+            "line1": "123 Main St",
+            "city": "San Francisco",
+            "state": "US-CA",
+            "postal_code": "94102",
+            "country": "US",
+        }
+
+    @pytest.mark.auth(AuthSubjectFixture(subject="organization"))
+    async def test_explicit_null_billing_address(
+        self,
+        save_fixture: SaveFixture,
+        session: AsyncSession,
+        client: AsyncClient,
+        organization: Organization,
+    ) -> None:
+        address = Address(country=CountryAlpha2("FR"))
+        customer = await create_customer(
+            save_fixture, organization=organization, billing_address=address
+        )
+        response = await client.patch(
+            f"/v1/customers/{customer.id}",
+            json={"billing_address": None},
+        )
+
+        assert response.status_code == 422
+        assert any(
+            error["loc"] == ["body", "billing_address"]
+            for error in response.json()["detail"]
+        )
+        await session.refresh(customer)
+        assert customer.billing_address == address
 
     @pytest.mark.auth
     async def test_metadata_update(
