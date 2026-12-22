@@ -27,4 +27,6 @@ groups:
           expression: *polar_5xx_expr
           rule_revision: "2026-11-20.1"
           runbook_url: "https://raw.githubusercontent.com/ai-mo-du-lo/polar/2960525191a721d0698a131b024a0e025fe2369c/docs/runbooks/polar-endpoint-5xx.md"
+          vcs_repository_url_full: "https://github.com/ai-mo-du-lo/polar"
+          vcs_ref_head_revision: "7f2bd5f7cddb079ae85d70d3df7db3130b7710ec"
           exception: "{{ $labels.exception }}"
