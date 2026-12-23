@@ -114,6 +114,7 @@ from polar.notifications.notification import (
 )
 from polar.notifications.service import PartialNotification
 from polar.notifications.service import notifications as notifications_service
+from polar.order.exceptions import NoPendingBillingEntries
 from polar.order.repository import OrderRepository
 from polar.organization.repository import (
     SUBSCRIPTION_CANCELLATION_STATUSES,
@@ -533,9 +534,12 @@ class SubscriptionUpdateContext:
                     payment_mode=PaymentMode.sync,
                 )
             case "invoice":
-                await self.service._create_subscription_update_order(
-                    self.session, self.subscription
-                )
+                try:
+                    await self.service._create_subscription_update_order(
+                        self.session, self.subscription
+                    )
+                except NoPendingBillingEntries:
+                    pass
 
         if self._event_metadata:
             await event_service.create_event(

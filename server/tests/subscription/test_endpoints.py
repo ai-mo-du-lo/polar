@@ -20,10 +20,12 @@ from polar.models import (
     UserOrganization,
 )
 from polar.models.customer_seat import SeatStatus
+from polar.models.discount import DiscountDuration, DiscountType
 from polar.models.order import OrderStatus
 from polar.models.product_price import ProductPriceSeatUnit
 from polar.models.subscription import CustomerCancellationReason, SubscriptionStatus
 from polar.models.subscription_meter import SubscriptionMeter
+from polar.order.repository import OrderRepository
 from polar.order.service import PaymentFailed, PaymentFailedReason
 from polar.postgres import AsyncSession
 from polar.subscription.repository import SubscriptionRepository
@@ -36,6 +38,7 @@ from tests.fixtures.random_objects import (
     create_canceled_subscription,
     create_customer,
     create_customer_seat,
+    create_discount,
     create_meter,
     create_order,
     create_product,
@@ -1297,6 +1300,64 @@ class TestSubscriptionUpdateSeats:
             json={"seats": 10},
         )
         assert response.status_code == 401
+
+    @pytest.mark.auth
+    @pytest.mark.parametrize(
+        "proration_behavior",
+        [SubscriptionProrationBehavior.invoice, SubscriptionProrationBehavior.prorate],
+    )
+    async def test_fully_discounted_seat_increase(
+        self,
+        client: AsyncClient,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        user_organization: UserOrganization,
+        customer: Customer,
+        organization: Organization,
+        proration_behavior: SubscriptionProrationBehavior,
+    ) -> None:
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        discount = await create_discount(
+            save_fixture,
+            type=DiscountType.percentage,
+            basis_points=10000,
+            duration=DiscountDuration.forever,
+            organization=organization,
+        )
+        now = utc_now()
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=1,
+            discount=discount,
+            current_period_start=now - timedelta(days=15),
+            current_period_end=now + timedelta(days=15),
+        )
+        subscription.discount_applied_at = subscription.current_period_start
+        await save_fixture(subscription)
+        order_repository = OrderRepository.from_session(session)
+        assert await order_repository.get_all_by_subscription(subscription.id) == []
+
+        response = await client.patch(
+            f"/v1/subscriptions/{subscription.id}",
+            json={"seats": 2, "proration_behavior": proration_behavior.value},
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["seats"] == 2
+        assert response.json()["amount"] == 2000
+        response = await client.get(f"/v1/subscriptions/{subscription.id}")
+        assert response.status_code == 200, response.text
+        assert response.json()["seats"] == 2
+        await session.refresh(subscription)
+        assert subscription.seats == 2
+        assert await order_repository.get_all_by_subscription(subscription.id) == []
 
     @pytest.mark.auth
     async def test_seat_increase(

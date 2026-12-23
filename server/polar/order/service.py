@@ -45,7 +45,7 @@ from polar.event.system import (
     build_system_event,
 )
 from polar.eventstream.service import publish as eventstream_publish
-from polar.exceptions import PolarError, PolarRequestValidationError, ValidationError
+from polar.exceptions import PolarRequestValidationError, ValidationError
 from polar.file.s3 import S3_SERVICES
 from polar.integrations.stripe.service import (
     STRIPE_METADATA_PAYMENT_TRIGGER,
@@ -138,14 +138,13 @@ from polar.webhook.service import webhook as webhook_service
 from polar.worker import enqueue_job, make_bulk_job_delay_calculator
 
 from .amounts import apply_wallet_balance, calculate_tax, compute_order_amounts
+from .exceptions import NoPendingBillingEntries as NoPendingBillingEntries
+from .exceptions import OrderError as OrderError
 from .repository import OrderRepository
 from .schemas import OrderCreate, OrderInvoice, OrderReceipt, OrderUpdate
 from .sorting import OrderSortProperty
 
 log: Logger = structlog.get_logger()
-
-
-class OrderError(PolarError): ...
 
 
 class RecurringProduct(OrderError):
@@ -227,15 +226,6 @@ class OrderNotEligibleForRetry(OrderError):
         self.order = order
         message = f"Order {order.id} is not eligible for payment retry."
         super().__init__(message, 422)
-
-
-class NoPendingBillingEntries(OrderError):
-    def __init__(self, subscription: Subscription) -> None:
-        self.subscription = subscription
-        message = (
-            f"No pending billing entries found for subscription {subscription.id}."
-        )
-        super().__init__(message)
 
 
 class OrderNotPending(OrderError):

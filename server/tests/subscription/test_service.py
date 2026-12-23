@@ -73,6 +73,7 @@ from polar.notifications.notification import (
     NotificationType,
 )
 from polar.notifications.service import PartialNotification
+from polar.order.exceptions import NoPendingBillingEntries
 from polar.order.repository import OrderRepository
 from polar.order.service import PaymentFailed, PaymentFailedReason
 from polar.order.service import order as order_service
@@ -8909,6 +8910,195 @@ class TestUpdatePaymentMethodFromNewDefault:
 
 @pytest.mark.anyio
 class TestUpdateSeats:
+    @pytest.mark.parametrize(
+        "proration_behavior",
+        [SubscriptionProrationBehavior.invoice, SubscriptionProrationBehavior.prorate],
+    )
+    @pytest.mark.parametrize("has_pending_entry", [False, True])
+    async def test_fully_discounted_seat_increase(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        frozen_time: datetime,
+        mocker: MockerFixture,
+        enqueue_job_mock: MagicMock,
+        customer: Customer,
+        organization: Organization,
+        proration_behavior: SubscriptionProrationBehavior,
+        has_pending_entry: bool,
+    ) -> None:
+        product = await create_product(
+            save_fixture,
+            organization=organization,
+            recurring_interval=SubscriptionRecurringInterval.month,
+            prices=[("seat", 1000, "usd")],
+        )
+        discount = await create_discount(
+            save_fixture,
+            type=DiscountType.percentage,
+            basis_points=10000,
+            duration=DiscountDuration.forever,
+            organization=organization,
+        )
+        subscription = await create_subscription_with_seats(
+            save_fixture,
+            product=product,
+            customer=customer,
+            seats=1,
+            discount=discount,
+            current_period_start=frozen_time - timedelta(days=15),
+            current_period_end=frozen_time + timedelta(days=15),
+        )
+        subscription.discount_applied_at = subscription.current_period_start
+        await save_fixture(subscription)
+        if has_pending_entry:
+            await subscription_service._create_cycle_billing_entries(
+                session, subscription
+            )
+            await session.flush()
+
+        billing_repository = BillingEntryRepository.from_session(session)
+        original_entries = await billing_repository.get_pending_by_subscription(
+            subscription.id
+        )
+        assert len(original_entries) == int(has_pending_entry)
+        updated_hook = mocker.patch.object(
+            subscription_service, "_on_subscription_updated"
+        )
+        invoice_helper = mocker.spy(
+            subscription_service, "_create_subscription_update_order"
+        )
+        mocker.patch.object(order_service, "_on_order_created")
+        mocker.patch.object(order_service, "_on_order_updated")
+        enqueue_job_mock.reset_mock()
+
+        async with SubscriptionUpdateContext(
+            session, subscription, subscription_service
+        ) as ctx:
+            updated = await subscription_service.update_seats(
+                session,
+                ctx,
+                subscription,
+                seats=2,
+                proration_behavior=proration_behavior,
+            )
+        await session.flush()
+
+        assert updated.seats == 2
+        assert updated.amount == 2000
+        updated_hook.assert_awaited_once_with(
+            session, subscription, previous_product=None
+        )
+        enqueue_job_mock.assert_any_call("customer.state_changed", customer.id)
+        events = await get_all_by_name(session, SystemEvent.subscription_updated)
+        assert len(events) == 1
+        assert events[0].user_metadata["seats"] == 2
+        assert events[0].user_metadata["proration_behavior"] == proration_behavior.value
+
+        orders = await OrderRepository.from_session(session).get_all_by_subscription(
+            subscription.id
+        )
+        pending_entries = await billing_repository.get_pending_by_subscription(
+            subscription.id
+        )
+        if proration_behavior == SubscriptionProrationBehavior.invoice:
+            invoice_helper.assert_awaited_once_with(session, subscription)
+            assert len(orders) == int(has_pending_entry)
+            assert pending_entries == []
+            if has_pending_entry:
+                assert orders[0].total_amount == 0
+                assert orders[0].status == OrderStatus.paid
+                await session.refresh(original_entries[0])
+                assert original_entries[0].order_item_id is not None
+        else:
+            invoice_helper.assert_not_awaited()
+            assert orders == []
+            assert [entry.id for entry in pending_entries] == [
+                entry.id for entry in original_entries
+            ]
+        assert all(entry.type == BillingEntryType.cycle for entry in pending_entries)
+        seat_events = await get_all_by_name(
+            session, SystemEvent.subscription_seats_updated
+        )
+        assert len(seat_events) == 1
+        assert seat_events[0].user_metadata["old_seats"] == 1
+        assert seat_events[0].user_metadata["new_seats"] == 2
+
+    async def test_invoice_payment_failure_propagates(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        mocker: MockerFixture,
+        product: Product,
+        customer: Customer,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture, product=product, customer=customer
+        )
+        error = PaymentFailed(PaymentFailedReason.missing_payment_method)
+        invoice_helper = mocker.patch.object(
+            subscription_service,
+            "_create_subscription_update_order",
+            side_effect=error,
+        )
+        create_event = mocker.patch(
+            "polar.subscription.service.event_service.create_event"
+        )
+        after_updated = mocker.patch.object(
+            subscription_service, "_after_subscription_updated"
+        )
+
+        with pytest.raises(PaymentFailed) as exc_info:
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                ctx.set_billing_effect("invoice")
+                ctx.add_event_metadata(seats=2)
+
+        assert exc_info.value is error
+        invoice_helper.assert_awaited_once_with(session, subscription)
+        create_event.assert_not_awaited()
+        after_updated.assert_not_awaited()
+
+    @pytest.mark.parametrize("billing_effect", ["cycle", "cycle_sync"])
+    async def test_cycle_empty_billing_failure_propagates(
+        self,
+        session: AsyncSession,
+        save_fixture: SaveFixture,
+        mocker: MockerFixture,
+        product: Product,
+        customer: Customer,
+        billing_effect: str,
+    ) -> None:
+        subscription = await create_active_subscription(
+            save_fixture, product=product, customer=customer
+        )
+        error = NoPendingBillingEntries(subscription)
+        cycle = mocker.patch.object(
+            subscription_service, "cycle", side_effect=error
+        )
+        after_updated = mocker.patch.object(
+            subscription_service, "_after_subscription_updated"
+        )
+
+        with pytest.raises(NoPendingBillingEntries) as exc_info:
+            async with SubscriptionUpdateContext(
+                session, subscription, subscription_service
+            ) as ctx:
+                if billing_effect == "cycle":
+                    ctx.set_billing_effect("cycle")
+                else:
+                    ctx.set_billing_effect("cycle_sync")
+
+        assert exc_info.value is error
+        if billing_effect == "cycle":
+            cycle.assert_awaited_once_with(session, ctx, subscription)
+        else:
+            cycle.assert_awaited_once_with(
+                session, ctx, subscription, payment_mode=PaymentMode.sync
+            )
+        after_updated.assert_not_awaited()
+
     async def test_seat_increase_same_tier(
         self,
         session: AsyncSession,
