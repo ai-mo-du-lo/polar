@@ -1,3 +1,5 @@
+# Shared exceptions let subscription code import them without a circular service dependency.
+
 from polar.exceptions import PolarError
 from polar.models import Subscription
 
